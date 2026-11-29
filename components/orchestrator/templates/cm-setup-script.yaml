@@ -370,6 +370,9 @@ data:
       # quotes in the file are normal quotes in the parsed string values:
       #   gitlab-gitlab.apps.<old-domain>  -> the new cluster's GitLab host
       #   projects/1/ and PROJECT_ID = "1" -> the resolved project id
+      #     (only remediate_next_gitlab.json still carries those literals;
+      #      remediate_and_promote_gitlab.json resolves its project id from
+      #      the GitLab API at run time, so the rewrites are no-ops there)
       #   http_request credential_id       -> the new credential (if created)
       jq --arg host "${GITLAB_HOST}" --arg pid "${PROJECT_ID}" --arg cid "${NEW_CRED_ID}" '
         def rw: walk(if type == "string" then

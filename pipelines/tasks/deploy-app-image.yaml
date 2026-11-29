@@ -54,8 +54,10 @@ spec:
       type: string
       description: >-
         Health endpoint the Deployment's readiness/liveness probes poll. Must
-        be unauthenticated (this demo's apps expose /actuator/health
-        permitAll).
+        be unauthenticated and must EXIST on the deployed image: the run only
+        proceeds once it answers. The spring-boot example exposes
+        /actuator/health permitAll (the default); lightwell ships no Actuator
+        -- its test deployments pass /api/status instead.
       default: /actuator/health
     - name: PULL_SECRET_NAME
       type: string
