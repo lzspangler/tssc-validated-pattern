@@ -104,23 +104,108 @@ def created(run):
     return run["metadata"]["creationTimestamp"]
 '''
 
-build_url_code = '''import sys
+build_url_code = '''import json, ssl, sys, urllib.parse, urllib.request, urllib.error
 
 # ---------------------------------------------------------------------------
-# Configuration -- edit here, not further down.
+# Configuration -- edit here, not further down. GITLAB_HOST is the only
+# cluster-specific literal left: the orchestrator setup Job rewrites it to
+# the target cluster's GitLab host at import time (jq gsub over the
+# workflow JSON), so never "fix" it by hand.
 # ---------------------------------------------------------------------------
 GITLAB_HOST = "gitlab-gitlab.apps.cluster-b7zgr.dyn.redhatworkshops.io"
-PROJECT_ID = "1"   # development/spring-boot-example-application (verified on this cluster)
-# Fallback issue if the trigger expression below does not resolve at runtime.
-# The isdigit() guard means an unresolved expression literal falls back to
-# this constant instead of breaking the run (edit it if that happens).
-FALLBACK_ISSUE_IID = "55"
 
-raw = """${TRIGGER_REF}"""
-issue_iid = raw.strip() if raw.strip().isdigit() else FALLBACK_ISSUE_IID
+# Per-application table: the facts the GitLab API cannot provide. Each app
+# repo lives in the `development` group with its OWN project-bot token
+# Secret in tssc-app-ci (a GitLab project bot is a member of exactly one
+# project), and its own gitops repository and Helm chart path. Everything
+# numeric (the GitLab project id) is resolved from the API below instead of
+# hardcoded: GitLab assigns ids in creation order and a fresh cluster can
+# number its projects differently.
+APPS = {
+    "spring-boot": {
+        "project_path": "development/spring-boot-example-application",
+        "secret_name": "scm-auth-secret",
+        "gitops_path": "development/spring-boot-example-gitops",
+        "gitops_secret": "scm-auth-gitops-secret",
+        "chart_path": "app/spring-boot-example",
+    },
+    "lightwell": {
+        "project_path": "development/lightwell-java-demo-app",
+        "secret_name": "scm-auth-lightwell-secret",
+        "gitops_path": "development/lightwell-java-demo-app-gitops",
+        "gitops_secret": "scm-auth-lightwell-gitops-secret",
+        "chart_path": "app/lightwell-java-demo",
+    },
+}
 
-notes_url = "https://%s/api/v4/projects/%s/issues/%s/notes" % (GITLAB_HOST, PROJECT_ID, issue_iid)
-print(notes_url)'''.replace("${TRIGGER_REF}", "${trigger.issue_iid}")
+raw_project = """${TRIGGER_PROJECT}"""
+project = raw_project.strip().lower()
+if project not in APPS:
+    sys.exit("Unknown or missing 'project' trigger input (%r); expected one of: %s"
+             % (raw_project.strip(), ", ".join(sorted(APPS))))
+
+raw_iid = """${TRIGGER_IID}"""
+issue_iid = raw_iid.strip()
+if not issue_iid.isdigit():
+    sys.exit("Missing or invalid 'issue_iid' trigger input (%r); pass the issue "
+             "number from the issue URL, e.g. 15" % raw_iid.strip())
+
+app = APPS[project]
+
+# GitLab API over the Route: the demo projects are public, so the anonymous
+# API answers. TLS verification is off: the Route serves the cluster ingress
+# certificate, which the in-cluster CA bundle does not validate (same as
+# the MR-polling node below).
+_noverify = ssl.create_default_context()
+_noverify.check_hostname = False
+_noverify.verify_mode = ssl.CERT_NONE
+
+def _gitlab(path):
+    req = urllib.request.Request("https://%s/api/v4%s" % (GITLAB_HOST, path))
+    with urllib.request.urlopen(req, context=_noverify, timeout=30) as resp:
+        return json.loads(resp.read().decode() or "{}")
+
+enc = urllib.parse.quote(app["project_path"], safe="")
+try:
+    info = _gitlab("/projects/%s" % enc)
+except urllib.error.HTTPError as exc:
+    sys.exit("GitLab does not know project %s (HTTP %d) -- wrong cluster, or "
+             "the repository was not imported." % (app["project_path"], exc.code))
+project_id = str(info["id"])
+
+# Validate the issue exists NOW, with a helpful message: a bad number used
+# to surface two nodes later as an opaque "GitLab rejected the /remediate
+# comment: HTTP 404" (exactly how a run against the other app's issue
+# numbering failed).
+try:
+    _gitlab("/projects/%s/issues/%s" % (project_id, issue_iid))
+except urllib.error.HTTPError as exc:
+    if exc.code != 404:
+        raise
+    try:
+        issues = _gitlab("/projects/%s/issues?state=opened&per_page=10" % project_id)
+        listing = "; ".join("#%s %s" % (i["iid"], i["title"]) for i in issues) or "(none open)"
+    except Exception:
+        listing = "(could not list open issues)"
+    sys.exit("Issue #%s does not exist in %s. Open issues: %s"
+             % (issue_iid, app["project_path"], listing))
+
+# The ONLY stdout line: every downstream node json.loads this node's stdout.
+print(json.dumps({
+    "project": project,
+    "project_path": app["project_path"],
+    "project_id": project_id,
+    "secret_name": app["secret_name"],
+    "issue_iid": issue_iid,
+    "git_host": GITLAB_HOST,
+    "notes_url": "https://%s/api/v4/projects/%s/issues/%s/notes"
+                 % (GITLAB_HOST, project_id, issue_iid),
+    "issue_ref_prefix": app["project_path"],
+    "gitops_url": "https://%s/%s" % (GITLAB_HOST, app["gitops_path"]),
+    "gitops_secret": app["gitops_secret"],
+    "values_path": "%s/environments/prod/values.yaml" % app["chart_path"],
+}))'''.replace("${TRIGGER_PROJECT}", "${trigger.project}") \
+    .replace("${TRIGGER_IID}", "${trigger.issue_iid}")
 
 wait_code = CLUSTER_API_HELPERS + '''
 # ---------------------------------------------------------------------------
@@ -133,12 +218,12 @@ REMEDIATION_TIMEOUT_MIN = 120
 BUILD_TIMEOUT_MIN = 60
 POLL_SECONDS = 30
 
-NOTES_URL = """${URLBUILDER_REF}"""
-ISSUE_IID = NOTES_URL.rstrip("/").split("/")[-2]
+COORDS = json.loads("""${URLBUILDER_REF}""")
+ISSUE_IID = COORDS["issue_iid"]
 # Progress goes to stderr on purpose: downstream nodes parse this node's
 # stdout as a single JSON line, so stdout must contain ONLY the final JSON.
-print("Remediating issue %s; waiting for agentic-cve-remediation to finish..." % ISSUE_IID,
-      file=sys.stderr)
+print("Remediating issue %s in %s; waiting for agentic-cve-remediation to finish..."
+      % (ISSUE_IID, COORDS["project_path"]), file=sys.stderr)
 
 def _latest_issue_run():
     runs = [r for r in list_runs("agentic-cve-remediation") if param(r, "issue-iid") == ISSUE_IID]
@@ -206,13 +291,14 @@ project_path, _, mr_iid = mr_rest.partition("/-/merge_requests/")
 print("Remediation opened %s; waiting for a human to merge it..." % pr_url,
       file=sys.stderr)
 
-# GitLab API access: the app repository's project token, read from
-# scm-auth-secret in the pipeline namespace (the worker RBAC grants exactly
-# that one Secret). TLS verification is off for these calls: the GitLab
-# Route serves the cluster ingress certificate, which the in-cluster CA
-# bundle does not validate.
+# GitLab API access: the app repository's own project token, read from the
+# per-app Secret the resolve node picked (scm-auth-secret for spring-boot,
+# scm-auth-lightwell-secret for lightwell) in the pipeline namespace (the
+# worker RBAC grants exactly those two Secrets). TLS verification is off
+# for these calls: the GitLab Route serves the cluster ingress certificate,
+# which the in-cluster CA bundle does not validate.
 import base64
-_sec = api("GET", "/api/v1/namespaces/%s/secrets/scm-auth-secret" % NAMESPACE)
+_sec = api("GET", "/api/v1/namespaces/%s/secrets/%s" % (NAMESPACE, COORDS["secret_name"]))
 gl_token = base64.b64decode(_sec.get("data", {}).get("token", "")).decode()
 _noverify = ssl.create_default_context()
 _noverify.check_hostname = False
@@ -356,20 +442,23 @@ import base64
 
 BUILD = json.loads("""${WAITBUILD_REF}""")
 TESTS = json.loads("""${RUNTESTS_REF}""")
+# Per-app GitLab/gitops coordinates resolved by the first node: which
+# gitops repo to promote into, which prod values file, which gitops bot
+# Secret, which app token Secret for the evidence note, and the issue
+# notes URL itself.
+COORDS = json.loads("""${URLBUILDER_REF}""")
 PROD_TIMEOUT_MIN = 30
 POLL_SECONDS = 30
-# GitLab coordinates for the evidence note posted on the issue afterwards.
-GITLAB_HOST = "gitlab-gitlab.apps.cluster-b7zgr.dyn.redhatworkshops.io"
-PROJECT_ID = "1"   # development/spring-boot-example-application
 
 # ---------------------------------------------------------------------------
 # Both test pipelines succeeded: promote the image to prod. gitops-cd-prod
-# defaults everything except the image; we pass the app repo/commit for the
-# MR context, auto-merge=true so the promotion MR merges itself, and the
-# issue reference so the MR description links back to the remediation issue
-# (GitLab shows the MR on the issue's activity feed as "mentioned in merge
-# request"; both demo projects are public, so the cross-project reference
-# resolves even though the MR is authored by the gitops project's own bot).
+# defaults nothing app-specific safely anymore: we pass the app repo/commit
+# for the MR context, auto-merge=true so the promotion MR merges itself,
+# the per-app gitops routing (below), and the issue reference so the MR
+# description links back to the remediation issue (GitLab shows the MR on
+# the issue's activity feed as "mentioned in merge request"; both demo
+# projects are public, so the cross-project reference resolves even though
+# the MR is authored by the gitops project's own bot).
 # ---------------------------------------------------------------------------
 body = {
     "apiVersion": "tekton.dev/v1",
@@ -386,8 +475,17 @@ body = {
             {"name": "app-repo-url", "value": BUILD["git_url"]},
             {"name": "app-commit", "value": BUILD["commit"]},
             {"name": "auto-merge", "value": "true"},
+            # Per-app gitops routing: gitops-url has NO default in the
+            # pipeline (the cluster-defaults Job patches it only for the
+            # PaC-started runs), and values-path / scm-secret-name default
+            # to the spring-boot app -- without these a lightwell
+            # promotion would bump spring-boot's values with lightwell's
+            # image.
+            {"name": "gitops-url", "value": COORDS["gitops_url"]},
+            {"name": "values-path", "value": COORDS["values_path"]},
+            {"name": "scm-secret-name", "value": COORDS["gitops_secret"]},
             {"name": "issue-ref",
-             "value": "development/spring-boot-example-application#%s" % BUILD["issue_iid"]},
+             "value": "%s#%s" % (COORDS["issue_ref_prefix"], BUILD["issue_iid"])},
             # "Closes" (gitops-cd-prod's own default, restated here so the
             # workflow is self-documenting): the MR merging into the gitops
             # repo's default branch auto-closes the remediation issue -- a
@@ -420,14 +518,15 @@ while True:
         # The MR lives in the gitops project, but a note carrying the MR URL
         # is itself a cross-project reference -- GitLab links the two both
         # ways (this complements the MR-description reference set up via
-        # issue-ref above). The token is the app repo's own scm-auth-secret
+        # issue-ref above). The token is the app repo's own per-app Secret
         # (read through the Kubernetes API, same as the /remediate comment
         # node -- no platform credential copy). Best-effort by design: the
         # promotion already succeeded, so a failure here only warns.
         # ------------------------------------------------------------------
         try:
             secret = api("GET",
-                         "/api/v1/namespaces/tssc-app-ci/secrets/scm-auth-secret")
+                         "/api/v1/namespaces/tssc-app-ci/secrets/%s"
+                         % COORDS["secret_name"])
             gitlab_token = base64.b64decode(secret["data"]["token"]).decode()
             note = ("Promoted to prod: image `%s`\\n\\n"
                     "- Promotion MR: %s (merged: %s)\\n"
@@ -436,9 +535,7 @@ while True:
                     % (BUILD["image"], mr_url,
                        "yes" if merged == "1" else "no",
                        TESTS["functional_run"], TESTS["integration_run"]))
-            req = urllib.request.Request(
-                "https://%s/api/v4/projects/%s/issues/%s/notes"
-                % (GITLAB_HOST, PROJECT_ID, BUILD["issue_iid"]),
+            req = urllib.request.Request(COORDS["notes_url"],
                 data=json.dumps({"body": note}).encode(), method="POST")
             req.add_header("PRIVATE-TOKEN", gitlab_token)
             req.add_header("Content-Type", "application/json")
@@ -459,25 +556,28 @@ while True:
     if time.time() > deadline:
         sys.exit("Timed out after %d min waiting for %s" % (PROD_TIMEOUT_MIN, name))
     time.sleep(POLL_SECONDS)'''.replace("${WAITBUILD_REF}", "${%s.stdout}" % WAITBUILD) \
-                            .replace("${RUNTESTS_REF}", "${%s.stdout}" % RUNTESTS)
+                            .replace("${RUNTESTS_REF}", "${%s.stdout}" % RUNTESTS) \
+                            .replace("${URLBUILDER_REF}", "${%s.stdout}" % URLBUILDER)
 
 comment_code = CLUSTER_API_HELPERS + '''
 import base64
 
-NOTES_URL = """${URLBUILDER_REF}"""
+COORDS = json.loads("""${URLBUILDER_REF}""")
 
 # ---------------------------------------------------------------------------
 # Comment /remediate on the issue. The GitLab token is NOT a platform
-# credential copy: it is read from the tssc-app-ci secret scm-auth-secret --
-# the same single source of truth the pipelines use -- through the
-# Kubernetes API (the worker pods' service account is granted `get` on
-# exactly that one secret by the orchestrator component's RBAC,
+# credential copy: it is read from the chosen app's OWN Secret in tssc-app-ci
+# (scm-auth-secret for spring-boot, scm-auth-lightwell-secret for lightwell
+# -- a GitLab project bot is a member of exactly one project) -- the same
+# single source of truth the pipelines use -- through the Kubernetes API
+# (the worker pods' service account is granted `get` on exactly those
+# secrets by the orchestrator component's RBAC,
 # automation/gitops/components/orchestrator).
 # ---------------------------------------------------------------------------
-secret = api("GET", "/api/v1/namespaces/tssc-app-ci/secrets/scm-auth-secret")
+secret = api("GET", "/api/v1/namespaces/tssc-app-ci/secrets/%s" % COORDS["secret_name"])
 token = base64.b64decode(secret["data"]["token"]).decode()
 
-req = urllib.request.Request(NOTES_URL,
+req = urllib.request.Request(COORDS["notes_url"],
                              data=json.dumps({"body": "/remediate"}).encode(),
                              method="POST")
 req.add_header("Content-Type", "application/json")
@@ -496,7 +596,8 @@ print("Commented /remediate on the issue (note id %s); the "
 workflow = {
     "schema_version": "2.0.0",
     "name": "Remediate Test Promote Gitlab",
-    "description": "Remediate a human-chosen GitLab issue, wait for the merge "
+    "description": "Remediate a human-chosen GitLab issue in either demo "
+                   "application (spring-boot or lightwell), wait for the merge "
                    "and CI image build, run both image-level test pipelines, "
                    "and on success promote the image to prod with auto-merge",
     "triggers": [
@@ -512,12 +613,16 @@ workflow = {
                 "input_schema": {
                     "type": "object",
                     "properties": {
+                        "project": {
+                            "type": "string",
+                            "description": "Which application to remediate: 'spring-boot' (development/spring-boot-example-application) or 'lightwell' (development/lightwell-java-demo-app)",
+                        },
                         "issue_iid": {
                             "type": "string",
-                            "description": "Issue number (iid) in development/spring-boot-example-application to remediate, test and promote, e.g. 55",
+                            "description": "Issue number (iid) in the chosen application's project to remediate, test and promote, e.g. 12",
                         }
                     },
-                    "required": ["issue_iid"],
+                    "required": ["project", "issue_iid"],
                 }
             },
             "position": {"x": 0, "y": 250},
@@ -527,7 +632,7 @@ workflow = {
         {
             "id": URLBUILDER,
             "type": "script",
-            "name": "Build issue notes URL",
+            "name": "Resolve app project and issue",
             "parameters": {"language": "python", "code": build_url_code},
             "settings": {},
             "position": {"x": 480, "y": 250},

@@ -47,8 +47,12 @@ rules:
       # Created by the app-environments component (gitlab init job). The
       # worker reads the GitLab API token to comment / close issues; the
       # setup Job reads the same secret to create the orchestrator
-      # credential below.
+      # credential below. One secret PER APPLICATION repo: a GitLab
+      # project-bot user is a member of exactly one project, so the
+      # lightwell workflow nodes must read lightwell's own token (the
+      # resolve node picks the name per trigger input).
       - scm-auth-secret
+      - scm-auth-lightwell-secret
     verbs:
       - get
 ---
