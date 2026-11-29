@@ -94,6 +94,7 @@ function formatCommentHtml(raw) {
         if (/^[-*]\s+/.test(trimmed) || /^\d+\.\s+/.test(trimmed)) {
             const ordered = /^\d+\.\s+/.test(trimmed);
             const items = [];
+            const startIndex = i;
             while (i < lines.length) {
                 const t = lines[i].trim();
                 if (!t) break;
