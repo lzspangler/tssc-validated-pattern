@@ -165,6 +165,13 @@ spec:
         fi
 
         REPO_PATH="$(echo "${GIT_URL}" | sed -E 's#^https?://##; s#^[^/]+/##; s#\.git$##')"
+        # Derive GIT_HOST from GIT_URL when the param is empty (no hardcoded
+        # cluster-domain default to go stale -- the host is always the host
+        # of the gitops repo URL itself).
+        if [ -z "${GIT_HOST}" ]; then
+          GIT_HOST="$(echo "${GIT_URL}" | sed -E 's#^https?://##; s#/.*$##')"
+          echo "Derived GIT_HOST=${GIT_HOST} from GIT_URL (param was empty)."
+        fi
         AUTH_URL="https://${USERNAME}:${TOKEN}@${GIT_HOST}/${REPO_PATH}.git"
         CLEAN_URL="https://${GIT_HOST}/${REPO_PATH}.git"
 
