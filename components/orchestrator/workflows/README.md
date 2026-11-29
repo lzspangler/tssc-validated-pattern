@@ -134,7 +134,11 @@ either demo application:
    `test-image-functional` and `test-image-integration` PipelineRuns against
    the new image (same shape as the hand-run versions: pipeline SA, fresh
    2Gi workspace, `maven-settings`, tests pinned to the built commit,
-   evidence comments on the issue). Both must succeed — the first failure
+   evidence comments on the issue). Each run also passes the per-app
+   `health-path`: `deploy-app-image` health-gates the run on the deployed
+   image serving it, and lightwell ships no Actuator — its deployments
+   probe `/api/status` instead of the pipelines' `/actuator/health`
+   (spring-boot) default. Both must succeed — the first failure
    fails the workflow and blocks promotion.
 5. **Promote to prod** — creates a `gitops-cd-prod` PipelineRun with the new
    image and `auto-merge: "true"`, waits for it, and reports the promotion
@@ -260,7 +264,12 @@ kept here because it explains what the workflow scripts actually depend on.
 
 ### Assumptions worth knowing
 
-- **Build↔issue correlation**: the wait node resolves the remediation MR
+- **Build↔issue correlation**: the wait node selects the remediation run by
+  BOTH the issue number and the application (it normalizes the run's
+  `git-url` param to a `<group>/<project>` path and matches it against the
+  resolved project — issue iids are project-scoped, so a spring-boot run
+  for issue 15 must never satisfy or abort a lightwell-15 workflow). It
+  resolves the remediation MR
   from the remediation run's `REMEDIATION_PR_URL` result, polls the GitLab
   API (the app repo's own project token, read from the per-app Secret the
   resolve node picked — the worker RBAC grants exactly those two Secrets)

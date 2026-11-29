@@ -128,6 +128,7 @@ APPS = {
         "gitops_path": "development/spring-boot-example-gitops",
         "gitops_secret": "scm-auth-gitops-secret",
         "chart_path": "app/spring-boot-example",
+        "health_path": "/actuator/health",
     },
     "lightwell": {
         "project_path": "development/lightwell-java-demo-app",
@@ -135,6 +136,10 @@ APPS = {
         "gitops_path": "development/lightwell-java-demo-app-gitops",
         "gitops_secret": "scm-auth-lightwell-gitops-secret",
         "chart_path": "app/lightwell-java-demo",
+        # lightwell ships no Actuator: its controllers map only / and
+        # /api/status, so a deployment probing /actuator/health never
+        # becomes ready and the image-test run can never pass.
+        "health_path": "/api/status",
     },
 }
 
@@ -204,6 +209,7 @@ print(json.dumps({
     "gitops_url": "https://%s/%s" % (GITLAB_HOST, app["gitops_path"]),
     "gitops_secret": app["gitops_secret"],
     "values_path": "%s/environments/prod/values.yaml" % app["chart_path"],
+    "health_path": app["health_path"],
 }))'''.replace("${TRIGGER_PROJECT}", "${trigger.project}") \
     .replace("${TRIGGER_IID}", "${trigger.issue_iid}")
 
@@ -225,8 +231,21 @@ ISSUE_IID = COORDS["issue_iid"]
 print("Remediating issue %s in %s; waiting for agentic-cve-remediation to finish..."
       % (ISSUE_IID, COORDS["project_path"]), file=sys.stderr)
 
+def _repo_path(url):
+    # https://<host>/<group>/<project>.git -> <group>/<project> (the
+    # webhook supplies GitLab's git_http_url, which carries the .git).
+    p = (url or "").split("://", 1)[-1]
+    p = p.split("/", 1)[1] if "/" in p else ""
+    return p[:-4] if p.endswith(".git") else p
+
 def _latest_issue_run():
-    runs = [r for r in list_runs("agentic-cve-remediation") if param(r, "issue-iid") == ISSUE_IID]
+    # Match BOTH the issue number AND the application: issue iids are
+    # project-scoped, so with only the issue number a spring-boot run for
+    # issue 15 would satisfy (and hand this workflow the wrong MR) or fail
+    # (and abort it) a lightwell-15 workflow.
+    runs = [r for r in list_runs("agentic-cve-remediation")
+            if param(r, "issue-iid") == ISSUE_IID
+            and _repo_path(param(r, "git-url")) == COORDS["project_path"]]
     return max(runs, key=created) if runs else None
 
 # A failure visible in the first moments of this node is usually a STALE run
@@ -359,7 +378,13 @@ print(json.dumps({"issue_iid": ISSUE_IID, "image": image, "commit": commit, "git
 
 tests_code = CLUSTER_API_HELPERS + '''
 BUILD = json.loads("""${WAITBUILD_REF}""")
-GIT_HOST = "gitlab-gitlab.apps.cluster-b7zgr.dyn.redhatworkshops.io"
+# Per-app coordinates from the resolve node: the GitLab host (replacing the
+# old hardcoded, setup-Job-rewritten literal) and the readiness path the
+# deployed image must serve -- spring-boot probes /actuator/health;
+# lightwell ships no Actuator, so its deployments probe /api/status instead
+# (the pipelines' health-path param, spring-boot's value, is overridden
+# here per application).
+COORDS = json.loads("""${URLBUILDER_REF}""")
 TESTS_TIMEOUT_MIN = 90
 POLL_SECONDS = 30
 
@@ -389,7 +414,11 @@ def test_run(pipeline):
                 {"name": "git-url", "value": BUILD["git_url"]},
                 {"name": "revision", "value": BUILD["commit"]},
                 {"name": "issue-iid", "value": BUILD["issue_iid"]},
-                {"name": "git-host", "value": GIT_HOST},
+                {"name": "git-host", "value": COORDS["git_host"]},
+                # Readiness path for the app's Deployment: deploy-app-image
+                # health-gates the run on it, and lightwell serves no
+                # /actuator/health.
+                {"name": "health-path", "value": COORDS["health_path"]},
             ],
             "taskRunSpecs": [{"pipelineTaskName": t, "serviceAccountName": "pipeline"}
                              for t in TASKS],
@@ -435,7 +464,8 @@ while pending:
 # The ONLY stdout line: the promote node json.loads this node's stdout.
 print(json.dumps({"image": BUILD["image"], "functional_run": functional,
                   "integration_run": integration}))'''.replace(
-    "${WAITBUILD_REF}", "${%s.stdout}" % WAITBUILD)
+    "${WAITBUILD_REF}", "${%s.stdout}" % WAITBUILD) \
+    .replace("${URLBUILDER_REF}", "${%s.stdout}" % URLBUILDER)
 
 promote_code = CLUSTER_API_HELPERS + '''
 import base64
