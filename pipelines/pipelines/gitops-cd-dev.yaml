@@ -74,11 +74,15 @@ spec:
     - name: gitops-url
       type: string
       description: GitLab URL of the gitops repository to promote into.
-      default: https://gitlab-gitlab.apps.cluster-b7zgr.dyn.redhatworkshops.io/development/spring-boot-example-gitops
+      # NO hardcoded default: the cluster-defaults Job patches this from
+      # deployer.domain at install; callers that know the value (the
+      # start-gitops-cd-dev task, the orchestrator) pass it explicitly.
+      default: ""
     - name: git-host
       type: string
       description: Host of the SCM serving the gitops repository.
-      default: gitlab-gitlab.apps.cluster-b7zgr.dyn.redhatworkshops.io
+      # Derived from gitops-url (or git-url) at runtime by the task.
+      default: ""
     - name: values-path
       type: string
       description: Values file inside the gitops repo whose image.tag is bumped.
