@@ -140,6 +140,15 @@ spec:
       type: string
       description: GitLab host for the application repo.
       default: ""
+    - name: snow-scm-secret-name
+      type: string
+      description: >-
+        App repo token Secret the lifecycle task reads the issue with (it
+        needs the issue body to derive the Snow correlation). Per app: a
+        GitLab project bot is a member of exactly one project, so a
+        lightwell promotion must read lightwell's issue with lightwell's
+        own token, not the spring-boot default.
+      default: scm-auth-secret
   results:
     - name: MR_URL
       description: URL of the promotion MR (empty if the tag was already current).
@@ -199,7 +208,7 @@ spec:
         - name: SCM_PROVIDER
           value: gitlab
         - name: SCM_SECRET_NAME
-          value: scm-auth-secret
+          value: $(params.snow-scm-secret-name)
         - name: SNOW_BASE_URL
           value: $(params.snow-api-url)
         - name: SNOW_SECRET_NAME

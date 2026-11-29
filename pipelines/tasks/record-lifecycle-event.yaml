@@ -20,7 +20,9 @@ spec:
     update time by reading the issue body for a correlation marker (by
     default the cve-decision marker's CVE_ID, then looking up the Snow
     incident by cmdb_ci + guid). An explicit SNOW_INCIDENT_NUMBER
-    overrides the lookup.
+    overrides the lookup and enables a Snow-only path: with no issue
+    number at all (ISSUE_IID empty), the GitLab leg is skipped and the
+    event is recorded on the explicit incident alone.
 
     GENERIC: the issue is just an issue, the incident is just an incident.
     The correlation marker is configurable (MARKER_KEY / MARKER_PREFIX) so
@@ -163,8 +165,12 @@ spec:
           echo "No event body (EVENT_BODY empty and EVENT_BODY_FILE absent or empty); nothing to record."
           exit 0
         fi
-        if [ -z "${ISSUE_IID}" ]; then
-          echo "No GitLab issue number (ISSUE_IID empty); nothing to record."
+        # An issue number OR an explicit Snow incident number is required:
+        # with only an explicit incident the GitLab leg is skipped and the
+        # event goes to Snow alone (a manual run can carry
+        # snow-incident-number with no SCM issue at all).
+        if [ -z "${ISSUE_IID}" ] && [ -z "${SNOW_INCIDENT_NUMBER}" ]; then
+          echo "No GitLab issue number (ISSUE_IID empty) and no explicit Snow incident; nothing to record."
           exit 0
         fi
 
@@ -175,7 +181,9 @@ spec:
         fi
 
         # --- 1. Post on the GitLab issue --------------------------------------
-        if [ -f /run/secrets/scm/token ]; then
+        if [ -z "${ISSUE_IID}" ]; then
+          echo "No GitLab issue number (ISSUE_IID empty); skipping the GitLab comment, recording on Snow only."
+        elif [ -f /run/secrets/scm/token ]; then
           TOKEN="$(cat /run/secrets/scm/token)"
           case "${SCM_PROVIDER}" in
             gitlab)

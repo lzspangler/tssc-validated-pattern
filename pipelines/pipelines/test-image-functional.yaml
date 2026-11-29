@@ -212,8 +212,11 @@ spec:
 
     # Success tail: a DAG task (NOT a finally task), so Tekton's ordinary
     # task-failure semantics skip it when run-tests fails -- the issue only
-    # receives evidence for a run that passed. It deliberately FAILS the run
-    # when it cannot post a comment it was asked to post.
+    # receives evidence for a run that passed. It still FAILS the run when
+    # the test step claimed success but left no reports (a broken invocation
+    # must not look like passing silence). POSTING the evidence is best-effort
+    # bookkeeping done by the finally recorder: a failed post logs a warning
+    # and never fails the run.
     - name: write-test-evidence
       runAfter:
         - run-tests
@@ -257,9 +260,12 @@ spec:
     # status: exactly one of them runs. Both are best-effort.
     - name: record-test-evidence
       # Success: the body written by write-test-evidence (full failsafe
-      # summary). Skipped (with write-test-evidence) when tests fail.
+      # summary). Gated on the WRITER's status, not run-tests': if the
+      # writer failed or was skipped (tests failed, or reports missing),
+      # this must not run -- on a reused workspace it could otherwise post
+      # a stale lifecycle-event-body.md from an earlier run.
       when:
-        - input: $(tasks.run-tests.status)
+        - input: $(tasks.write-test-evidence.status)
           operator: in
           values: ["Succeeded"]
       taskRef:

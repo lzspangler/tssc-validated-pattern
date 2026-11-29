@@ -92,6 +92,12 @@ spec:
         #!/usr/bin/env bash
         set -euo pipefail
 
+        # Remove any body left by an EARLIER run on a reused workspace
+        # before this run has produced one: the finally recorder is gated
+        # on this task's success, but the belt-and-braces guarantee that a
+        # stale PASSED summary can never be posted is deleting it up front.
+        rm -f "$(workspaces.source.path)/lifecycle-event-body.md"
+
         REPORT_DIR="target/failsafe-reports"
         if [ ! -d "${REPORT_DIR}" ] || ! ls "${REPORT_DIR}"/*.txt >/dev/null 2>&1; then
           echo "ERROR: no Failsafe reports under ${REPORT_DIR}." >&2
