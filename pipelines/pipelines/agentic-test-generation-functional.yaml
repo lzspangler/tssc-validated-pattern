@@ -235,6 +235,10 @@ spec:
         # ephemeral Deployment (same value the deploy task used for APP_NAME).
         - name: APP_NAME
           value: $(context.pipelineRun.name)
+        # The task's OWN health poll (and post-reset re-wait) must probe the
+        # same per-app path the deploy task's readiness probe used.
+        - name: HEALTH_PATH
+          value: $(params.health-path)
         - name: APP_USERNAME
           value: $(params.app-username)
         - name: APP_PASSWORD

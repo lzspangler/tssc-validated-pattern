@@ -60,6 +60,15 @@ spec:
         URL). The task health-checks it and fails loudly if it is unreachable.
         Tests target ONLY this URL.
       default: ""
+    - name: HEALTH_PATH
+      type: string
+      description: >-
+        Path appended to APP_BASE_URL for the task's own health poll (and the
+        post-reset re-wait). Must match what the app actually serves: the
+        spring-boot example's /actuator/health (the default), or lightwell's
+        /api/status -- the same per-app value deploy-app-under-test's
+        readiness probe uses.
+      default: /actuator/health
     - name: APP_NAME
       type: string
       description: >-
@@ -145,6 +154,8 @@ spec:
         # credentials -- the skill forbids hardcoding any of them.
         - name: APP_BASE_URL
           value: $(params.APP_BASE_URL)
+        - name: HEALTH_PATH
+          value: $(params.HEALTH_PATH)
         - name: APP_USERNAME
           value: $(params.APP_USERNAME)
         - name: APP_PASSWORD
@@ -284,7 +295,7 @@ spec:
         wait_for_app_health() {
           local timeout="${1:-300}" waited=0
           while [ "${waited}" -lt "${timeout}" ]; do
-            curl -sf "${APP_BASE_URL}/actuator/health" > /dev/null 2>&1 && return 0
+            curl -sf "${APP_BASE_URL}${HEALTH_PATH}" > /dev/null 2>&1 && return 0
             sleep 5; waited=$((waited + 5))
           done
           return 1
@@ -473,7 +484,7 @@ spec:
           # The agent may have probed the running app (or crashed it) during
           # the previous attempt; if it is no longer healthy, a state reset
           # also brings it back (pod deletion -> Deployment recreates).
-          if ! curl -sf "${APP_BASE_URL}/actuator/health" > /dev/null 2>&1; then
+          if ! curl -sf "${APP_BASE_URL}${HEALTH_PATH}" > /dev/null 2>&1; then
             echo "App unhealthy before attempt ${attempt}; resetting."
             reset_app_state || true
           fi
